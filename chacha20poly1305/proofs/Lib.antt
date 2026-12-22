@@ -1,0 +1,104 @@
+-- Copyright 2026 The chacha20poly1305-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The answers to the goals that the default tactic leaves.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Opening
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.chacha20poly1305.crate.needs use
+    aead-impl-ChaCha20Poly1305-decrypt-returns-clause-authentic-goal,
+    aead-impl-ChaCha20Poly1305-decrypt_in_place-returns-clause-authentic-goal,
+    aead-impl-ChaCha20Poly1305-decrypt_payload-returns-clause-authentic-goal,
+    aead-impl-XChaCha20Poly1305-decrypt-returns-clause-authentic-goal,
+    aead-impl-XChaCha20Poly1305-decrypt_in_place-returns-clause-authentic-goal,
+    aead-impl-XChaCha20Poly1305-decrypt_payload-returns-clause-authentic-goal,
+    aead-open_in_place-returns-then-is_err-goal,
+    aead-subnonce-returns-goal
+from Rattle.chacha20poly1305.crate.proofs.Opening use failed, none-case, opened-in-place, opened-vec
+from Rattle.chacha20poly1305.specs.Crate use seal, subkey, subnonce, unseal
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from native.List use drop, length, length-drop, replicate, take, take_of_length-le
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto)
+
+pub aead-subnonce-returns {𝓁} : aead-subnonce-returns-goal {𝓁}
+unfolding replicate
+aead-subnonce-returns known =
+    let nonce = known.args.nonce.now in
+    let copied = known.copy_chunk_at-chunk_at_mut in
+    let tail : copied.result ++ [] ≡ drop 16 nonce =
+      append-nil copied.result ∙ copied.ensures.value
+      ∙ take_of_length-le (drop 16 nonce) {i = 8} (omega (length-drop 16 nonce, known.ranges.nonce-length)) in
+    known.chunk_at_mut.ensures.after (ap length known.end-value ∙ copied.range-length)
+    ∙ ap (λ it. 0 ∷ 0 ∷ 0 ∷ 0 ∷ (it ++ [])) known.end-value ∙ ap (λ it. 0 ∷ 0 ∷ 0 ∷ 0 ∷ it) tail
+
+pub aead-open_in_place-returns-then-is_err {𝓁} : aead-open_in_place-returns-then-is_err-goal {𝓁}
+aead-open_in_place-returns-then-is_err known =
+    let old = known.args.buffer.old in
+    let atIs : known.at.result ≡ length old - 16 = known.at.is ∙ ap (λ m. m - 16) known.len-2.ensures.value in
+    let bufIs : known.as_mut_slice.result.old ≡ take (length old - 16) old =
+      known.as_mut_slice.ensures.before ∙ known.truncate.ensures.keeps ∙ ap (λ m. take m old) atIs in
+    let tg = known.copy_chunk_at-tag.result in
+    let tgIs : tg ≡ take 16 (drop (length old - 16) old) =
+      known.copy_chunk_at-tag.ensures.value ∙ ap (λ s. take 16 (drop known.at.result s)) known.as_slice.ensures.value
+      ∙ ap (λ m. take 16 (drop m old)) atIs in
+    let long : 16 ≤ length old = omega (known.if-len-lt16.is, known.len.ensures.value) in
+    let f = failed known.args.key.now known.args.nonce.now known.args.aad.now old known.as_mut_slice.result.old tg
+      known.borrow.new known.open_detached.result _ long bufIs tgIs known.open_detached.ensures.opened
+      known.open_detached.ensures.refused (sym known.is_err.ensures.value ∙ known.if-is_err.is) in
+    let appended = known.extend_from_slice.ensures.value in
+    let newIs : known.args.buffer.new ≡ known.borrow.new ++ tg =
+      appended.2 ∙ ap₂ (λ x y. x ++ y) (known.as_mut_slice.ensures.after ∙ known.end-value)
+        (equal_clones tg appended.0 appended.1) in
+    none-case (unseal known.args.key.now known.args.nonce.now known.args.aad.now old) known.args.buffer.new old f.0
+      refl (newIs ∙ f.1)
+
+pub aead-impl-ChaCha20Poly1305-decrypt-returns-clause-authentic {𝓁} :
+    aead-impl-ChaCha20Poly1305-decrypt-returns-clause-authentic-goal {𝓁}
+aead-impl-ChaCha20Poly1305-decrypt-returns-clause-authentic known p ok =
+    opened-vec _ _ _ _ known.open_vec.result _ known.open_vec.ensures.value p ok
+    ∙ ap (λ K. seal K known.args.nonce.now [] p) (sym known.fields_of-self.is)
+
+pub aead-impl-ChaCha20Poly1305-decrypt_payload-returns-clause-authentic {𝓁} :
+    aead-impl-ChaCha20Poly1305-decrypt_payload-returns-clause-authentic-goal {𝓁}
+aead-impl-ChaCha20Poly1305-decrypt_payload-returns-clause-authentic known p ok =
+    opened-vec _ _ _ _ known.open_vec.result _ known.open_vec.ensures.value p ok
+    ∙ ap (λ K. seal K known.args.nonce.now known.args.aad.now p) (sym known.fields_of-self.is)
+
+pub aead-impl-ChaCha20Poly1305-decrypt_in_place-returns-clause-authentic {𝓁} :
+    aead-impl-ChaCha20Poly1305-decrypt_in_place-returns-clause-authentic-goal {𝓁}
+aead-impl-ChaCha20Poly1305-decrypt_in_place-returns-clause-authentic known ok =
+    opened-in-place _ _ _ _ _ known.open_in_place.result _ known.open_in_place.ensures.value ok
+    ∙ ap (λ K. seal K known.args.nonce.now known.args.associated_data.now known.args.buffer.new)
+        (sym known.fields_of-self.is)
+
+pub aead-impl-XChaCha20Poly1305-decrypt-returns-clause-authentic {𝓁} :
+    aead-impl-XChaCha20Poly1305-decrypt-returns-clause-authentic-goal {𝓁}
+aead-impl-XChaCha20Poly1305-decrypt-returns-clause-authentic known p ok =
+    opened-vec _ _ _ _ known.open_vec.result _ known.open_vec.ensures.value p ok
+    ∙ ap₂ (λ K N. seal K N [] p)
+        (known.subkey.ensures.value ∙ ap (λ K. subkey K known.args.nonce.now) (sym known.fields_of-self.is))
+        known.subnonce.ensures.value
+
+pub aead-impl-XChaCha20Poly1305-decrypt_payload-returns-clause-authentic {𝓁} :
+    aead-impl-XChaCha20Poly1305-decrypt_payload-returns-clause-authentic-goal {𝓁}
+aead-impl-XChaCha20Poly1305-decrypt_payload-returns-clause-authentic known p ok =
+    opened-vec _ _ _ _ known.open_vec.result _ known.open_vec.ensures.value p ok
+    ∙ ap₂ (λ K N. seal K N known.args.aad.now p)
+        (known.subkey.ensures.value ∙ ap (λ K. subkey K known.args.nonce.now) (sym known.fields_of-self.is))
+        known.subnonce.ensures.value
+
+pub aead-impl-XChaCha20Poly1305-decrypt_in_place-returns-clause-authentic {𝓁} :
+    aead-impl-XChaCha20Poly1305-decrypt_in_place-returns-clause-authentic-goal {𝓁}
+aead-impl-XChaCha20Poly1305-decrypt_in_place-returns-clause-authentic known ok =
+    opened-in-place _ _ _ _ _ known.open_in_place.result _ known.open_in_place.ensures.value ok
+    ∙ ap₂ (λ K N. seal K N known.args.associated_data.now known.args.buffer.new)
+        (known.subkey.ensures.value ∙ ap (λ K. subkey K known.args.nonce.now) (sym known.fields_of-self.is))
+        known.subnonce.ensures.value

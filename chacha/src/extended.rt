@@ -1,0 +1,20 @@
+// Copyright 2026 The chacha20-rattle and chacha20poly1305-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! HChaCha20, which makes a key for XChaCha20 from a key and 16 bytes of a nonce: draft-irtf-cfrg-xchacha-03,
+//! section 2.2. The code is that of https://github.com/jiayaoqijia/chacha20-rattle, for 20 rounds.
+
+use crate::state::{start, word};
+use crate::two::{double_rounds, paired};
+use core::slice::copy_chunk_at;
+use std::simd::ToBytes;
+
+/// The key of 32 bytes that `key` and `input` give: the first and the last row of the state after 20 rounds.
+pub fn hchacha20(key: &[u8; 32], input: &[u8; 16]) -> [u8; 32]
+    ensures { result ≡ specs.hchacha20 key.now input.now }
+{
+    let from = start(key, &copy_chunk_at::<u8, 12>(input, 4));
+    let first = word(input, 0);
+    let s = double_rounds(paired(&from, first, first), 10);
+    s.a.shuffle(s.d, [0, 1, 2, 3, 8, 9, 10, 11]).to_le_bytes().to_array()
+}

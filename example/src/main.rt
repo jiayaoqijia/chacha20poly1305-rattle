@@ -1,0 +1,114 @@
+// Copyright 2026 The chacha20poly1305-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Seals and opens the examples of RFC 8439 and of the XChaCha draft, refuses an altered message, and proves that what
+//! is sealed opens again.
+
+#![targets("x86_64-linux")]
+
+use chacha20poly1305::{ChaCha20Poly1305, Error, XChaCha20Poly1305};
+
+ghost { from Rattle.chacha20poly1305.specs use P_MAX };
+
+/// Seals a message and opens it again. The contract says that the plaintext comes back, whatever key, nonce and
+/// additional data.
+#[total]
+pub fn there_and_back(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], text: &[u8]) -> Result<Vec<u8>, Error>
+    requires { length text.now < P_MAX }
+    ensures { result ≡ Ok text.now }
+{
+    let cipher = XChaCha20Poly1305::new(key);
+    let sealed = cipher.encrypt_payload(nonce, text, aad)?;
+    cipher.decrypt_payload(nonce, &sealed, aad)
+}
+
+#[unconfined]
+fn print_hex(name: &str, bytes: &[u8]) {
+    print!("{}", name);
+    for byte in bytes {
+        print!("{:02x}", byte);
+    }
+    println!("");
+}
+
+/// The example of README.md
+#[unconfined]
+fn readme() {
+    let key = [7u8; 32]; // a real one has to be random and secret
+    let nonce = [9u8; 12]; // never twice with the same key
+    let cipher = ChaCha20Poly1305::new(&key);
+
+    // The encrypted text, and then the tag
+    let sealed = cipher.encrypt_payload(&nonce, b"attack at dawn", b"header").unwrap();
+    let opened = cipher.decrypt_payload(&nonce, &sealed, b"header").unwrap();
+    assert!(opened.as_slice() == b"attack at dawn");
+
+    // One bit changed, and the message is refused. The text stays as it was.
+    let mut text = *b"attack at dawn";
+    let tag = cipher.encrypt_in_place_detached(&nonce, b"header", &mut text).unwrap();
+    let mut changed = text;
+    changed[3] ^= 1;
+    assert!(cipher.decrypt_in_place_detached(&nonce, b"header", &mut changed, &tag).is_err());
+    assert!(cipher.decrypt_in_place_detached(&nonce, b"header", &mut text, &tag).is_ok());
+    assert!(text == *b"attack at dawn");
+
+    // A nonce of 24 bytes is long enough to be picked at random.
+    let long = [5u8; 24];
+    let sealed = XChaCha20Poly1305::new(&key).encrypt(&long, b"attack at dawn").unwrap();
+    println!("README: {} bytes sealed", sealed.len());
+}
+
+#[unconfined]
+fn main() {
+    readme();
+    // RFC 8439, section 2.8.2
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        key[i] = 0x80 + i as u8;
+    }
+    let nonce = [0x07, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47];
+    let aad = [0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7];
+    let text = *b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, \
+        sunscreen would be it.";
+    let cipher = ChaCha20Poly1305::new(&key);
+    let mut sealed = text;
+    let tag = match cipher.encrypt_in_place_detached(&nonce, &aad, &mut sealed) {
+        Ok(tag) => tag,
+        Err(_) => [0u8; 16],
+    };
+    print_hex("ChaCha20-Poly1305 tag:  ", &tag);
+    assert!(sealed[..4] == [0xd3, 0x1a, 0x8d, 0x34]);
+    assert!(tag == [0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91]);
+
+    // One bit changed in the text or in the tag: refused, and the text stays as it was
+    let mut changed = sealed;
+    changed[5] ^= 1;
+    assert!(cipher.decrypt_in_place_detached(&nonce, &aad, &mut changed, &tag).is_err());
+    let mut wrong = tag;
+    wrong[3] ^= 0x80;
+    let mut opened = sealed;
+    assert!(cipher.decrypt_in_place_detached(&nonce, &aad, &mut opened, &wrong).is_err());
+    assert!(opened == sealed);
+    assert!(cipher.decrypt_in_place_detached(&nonce, &aad, &mut opened, &tag).is_ok());
+    assert!(opened == text);
+    println!("altered messages are refused");
+
+    // draft-irtf-cfrg-xchacha-03, appendix A.3.1
+    let mut long = [0u8; 24];
+    for i in 0..24 {
+        long[i] = 0x40 + i as u8;
+    }
+    let mut sealed = text;
+    let tag = match XChaCha20Poly1305::new(&key).encrypt_in_place_detached(&long, &aad, &mut sealed) {
+        Ok(tag) => tag,
+        Err(_) => [0u8; 16],
+    };
+    print_hex("XChaCha20-Poly1305 tag: ", &tag);
+    assert!(sealed[..4] == [0xbd, 0x6d, 0x17, 0x9d]);
+    assert!(tag == [0xc0, 0x87, 0x59, 0x24, 0xc1, 0xc7, 0x98, 0x79, 0x47, 0xde, 0xaf, 0xd8, 0x78, 0x0a, 0xcf, 0x49]);
+
+    match there_and_back(&key, &long, b"header", b"attack at dawn") {
+        Ok(back) => println!("there and back: {} bytes", back.len()),
+        Err(_) => println!("refused"),
+    }
+}

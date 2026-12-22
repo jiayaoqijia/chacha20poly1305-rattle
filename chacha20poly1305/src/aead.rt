@@ -1,0 +1,449 @@
+// Copyright 2026 The chacha20poly1305-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The two ciphers, over the AEAD of `chacha20_poly1305`.
+
+use chacha::hchacha20;
+use chacha20_poly1305::{ChaCha20_Poly1305_open, ChaCha20_Poly1305_seal};
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::marker::Model;
+
+ghost { from native.Bool use ltb };
+ghost { from native.List use drop, length, take };
+ghost { from std.Option use none, some };
+
+/// A message was refused: its tag is wrong, it is shorter than a tag, or its text is too long.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Error;
+
+/// Whether a text of `len` bytes may be sealed or opened: fewer than 64 * (2^32 - 1), nearly 256 GiB.
+fn fits(len: usize) -> bool
+    ensures { result ≡ ltb len specs.P_MAX }
+{
+    len < 64 * 0xffff_ffff
+}
+
+/// Encrypts `buffer` in place, and returns its tag. On an error `buffer` stays as it was.
+fn seal_detached(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> Result<[u8; 16], Error>
+    ensures sealed {
+        length buffer.old < specs.P_MAX
+        → (result ≡ Ok (specs.chacha20_aead_encrypt key.now nonce.now aad.now buffer.old).1)
+          × (buffer.new ≡ (specs.chacha20_aead_encrypt key.now nonce.now aad.now buffer.old).0)
+    }
+    ensures refused {
+        specs.P_MAX ≤ length buffer.old → (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+    }
+{
+    if !fits(buffer.len()) {
+        return Err(Error);
+    }
+    match ChaCha20_Poly1305_seal(key, nonce, aad, buffer) {
+        Ok(tag) => Ok(tag),
+        Err(_) => Err(Error),
+    }
+}
+
+/// Checks `tag`, and then decrypts `buffer` in place. On an error `buffer` stays as it was.
+fn open_detached(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8], tag: &[u8; 16]) -> Result<(), Error>
+    ensures opened {
+        length buffer.old < specs.P_MAX →
+          elim (specs.chacha20_aead_decrypt key.now nonce.now aad.now buffer.old tag.now) [
+            | some plaintext ↦ (result ≡ Ok tt) × (buffer.new ≡ plaintext)
+            | none ↦ (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+          ]
+    }
+    ensures refused {
+        specs.P_MAX ≤ length buffer.old → (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+    }
+{
+    if !fits(buffer.len()) {
+        return Err(Error);
+    }
+    match ChaCha20_Poly1305_open(key, nonce, aad, buffer, tag) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error),
+    }
+}
+
+/// The ciphertext and then the tag, in a new vector.
+fn seal_vec(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error>
+    ensures sealed {
+        length plaintext.now < specs.P_MAX → result ≡ Ok (specs.seal key.now nonce.now aad.now plaintext.now)
+    }
+    ensures refused { specs.P_MAX ≤ length plaintext.now → result ≡ Err (record { }) }
+{
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(plaintext);
+    let tag = seal_detached(key, nonce, aad, buffer.as_mut_slice())?;
+    buffer.extend_from_slice(&tag);
+    Ok(buffer)
+}
+
+/// Appends the tag to the ciphertext. On an error `buffer` stays as it was.
+fn seal_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buffer: &mut Vec<u8>) -> Result<(), Error>
+    ensures sealed {
+        length buffer.old < specs.P_MAX
+        → (result ≡ Ok tt) × (buffer.new ≡ specs.seal key.now nonce.now aad.now buffer.old)
+    }
+    ensures refused {
+        specs.P_MAX ≤ length buffer.old → (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+    }
+{
+    let tag = seal_detached(key, nonce, aad, buffer.as_mut_slice())?;
+    buffer.extend_from_slice(&tag);
+    Ok(())
+}
+
+/// The plaintext of a sealed message, in a new vector.
+fn open_vec(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error>
+    ensures {
+        elim (specs.unseal key.now nonce.now aad.now sealed.now) [
+          | some plaintext ↦ result ≡ Ok plaintext
+          | none ↦ result ≡ Err (record { })
+        ]
+    }
+{
+    if sealed.len() < 16 {
+        return Err(Error);
+    }
+    let at = sealed.len() - 16;
+    let tag = copy_chunk_at::<u8, 16>(sealed, at);
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(sealed.split_at(at).0);
+    open_detached(key, nonce, aad, buffer.as_mut_slice(), &tag)?;
+    Ok(buffer)
+}
+
+/// Replaces a sealed message with its plaintext. On an error `buffer` stays as it was.
+fn open_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buffer: &mut Vec<u8>) -> Result<(), Error>
+    ensures {
+        elim (specs.unseal key.now nonce.now aad.now buffer.old) [
+          | some plaintext ↦ (result ≡ Ok tt) × (buffer.new ≡ plaintext)
+          | none ↦ (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+        ]
+    }
+{
+    if buffer.len() < 16 {
+        return Err(Error);
+    }
+    let at = buffer.len() - 16;
+    let tag = copy_chunk_at::<u8, 16>(buffer.as_slice(), at);
+    buffer.truncate(at);
+    if open_detached(key, nonce, aad, buffer.as_mut_slice(), &tag).is_err() {
+        buffer.extend_from_slice(&tag);
+        return Err(Error);
+    }
+    Ok(())
+}
+
+/// The key of XChaCha20-Poly1305 for this nonce
+fn subkey(key: &[u8; 32], nonce: &[u8; 24]) -> [u8; 32]
+    ensures { result ≡ specs.subkey key.now nonce.now }
+{
+    hchacha20(key, &copy_chunk_at::<u8, 16>(nonce, 0))
+}
+
+/// The nonce of 12 bytes for it: 4 zeros and the last 8 bytes
+fn subnonce(nonce: &[u8; 24]) -> [u8; 12]
+    ensures { result ≡ specs.subnonce nonce.now }
+{
+    let mut last = [0; 12];
+    *chunk_at_mut::<u8, 8>(&mut last, 4) = copy_chunk_at::<u8, 8>(nonce, 16);
+    last
+}
+
+/// ChaCha20-Poly1305 of RFC 8439, with a key of 32 bytes and a nonce of 12. A contract sees it as its key.
+#[derive(Clone, Copy)]
+pub struct ChaCha20Poly1305 {
+    key: [u8; 32],
+}
+
+impl Model for ChaCha20Poly1305 {
+    ghost Value = { List ℕ };
+    ghost ChaCha20Poly1305 = { λ key. key };
+}
+
+impl ChaCha20Poly1305 {
+    /// The cipher with this key
+    pub fn new(key: &[u8; 32]) -> ChaCha20Poly1305
+        ensures { result ≡ key.now }
+    {
+        ChaCha20Poly1305 { key: *key }
+    }
+
+    /// The ciphertext of `plaintext`, followed by the tag of 16 bytes, with no additional data. Refused only if the
+    /// text has 64 * (2^32 - 1) bytes or more.
+    pub fn encrypt(&self, nonce: &[u8; 12], plaintext: &[u8]) -> Result<Vec<u8>, Error>
+        ensures sealed {
+            length plaintext.now < specs.P_MAX → result ≡ Ok (specs.seal self.now nonce.now [] plaintext.now)
+        }
+        ensures refused { specs.P_MAX ≤ length plaintext.now → result ≡ Err (record { }) }
+    {
+        seal_vec(&self.key, nonce, &[], plaintext)
+    }
+
+    /// The same, with additional data `aad`, which is authenticated but not encrypted: the crate's `Payload`.
+    pub fn encrypt_payload(&self, nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error>
+        ensures sealed {
+            length plaintext.now < specs.P_MAX → result ≡ Ok (specs.seal self.now nonce.now aad.now plaintext.now)
+        }
+        ensures refused { specs.P_MAX ≤ length plaintext.now → result ≡ Err (record { }) }
+    {
+        seal_vec(&self.key, nonce, aad, plaintext)
+    }
+
+    /// The plaintext of a sealed message with no additional data. An altered message is refused: whatever is
+    /// accepted, `sealed` is exactly the sealing of it.
+    pub fn decrypt(&self, nonce: &[u8; 12], sealed: &[u8]) -> Result<Vec<u8>, Error>
+        ensures opened {
+            elim (specs.unseal self.now nonce.now [] sealed.now) [
+              | some plaintext ↦ result ≡ Ok plaintext
+              | none ↦ result ≡ Err (record { })
+            ]
+        }
+        ensures authentic {
+            (plaintext : List ℕ) → result ≡ Ok plaintext
+            → sealed.now ≡ specs.seal self.now nonce.now [] plaintext
+        }
+    {
+        open_vec(&self.key, nonce, &[], sealed)
+    }
+
+    /// The same, with additional data.
+    pub fn decrypt_payload(&self, nonce: &[u8; 12], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error>
+        ensures opened {
+            elim (specs.unseal self.now nonce.now aad.now sealed.now) [
+              | some plaintext ↦ result ≡ Ok plaintext
+              | none ↦ result ≡ Err (record { })
+            ]
+        }
+        ensures authentic {
+            (plaintext : List ℕ) → result ≡ Ok plaintext
+            → sealed.now ≡ specs.seal self.now nonce.now aad.now plaintext
+        }
+    {
+        open_vec(&self.key, nonce, aad, sealed)
+    }
+
+    /// Encrypts `buffer` and appends the tag. On an error it stays as it was.
+    pub fn encrypt_in_place(&self, nonce: &[u8; 12], associated_data: &[u8], buffer: &mut Vec<u8>) -> Result<(), Error>
+        ensures sealed {
+            length buffer.old < specs.P_MAX
+            → (result ≡ Ok tt) × (buffer.new ≡ specs.seal self.now nonce.now associated_data.now buffer.old)
+        }
+        ensures refused {
+            specs.P_MAX ≤ length buffer.old → (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+        }
+    {
+        seal_in_place(&self.key, nonce, associated_data, buffer)
+    }
+
+    /// Replaces a sealed message with its plaintext. On an error it stays as it was.
+    pub fn decrypt_in_place(&self, nonce: &[u8; 12], associated_data: &[u8], buffer: &mut Vec<u8>) -> Result<(), Error>
+        ensures opened {
+            elim (specs.unseal self.now nonce.now associated_data.now buffer.old) [
+              | some plaintext ↦ (result ≡ Ok tt) × (buffer.new ≡ plaintext)
+              | none ↦ (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+            ]
+        }
+        ensures authentic {
+            result ≡ Ok tt → buffer.old ≡ specs.seal self.now nonce.now associated_data.now buffer.new
+        }
+    {
+        open_in_place(&self.key, nonce, associated_data, buffer)
+    }
+
+    /// Encrypts `buffer` in place, and returns the tag. On an error it stays as it was.
+    pub fn encrypt_in_place_detached(
+        &self,
+        nonce: &[u8; 12],
+        associated_data: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; 16], Error>
+        ensures sealed {
+            length buffer.old < specs.P_MAX
+            → (result ≡ Ok (specs.chacha20_aead_encrypt self.now nonce.now associated_data.now buffer.old).1)
+              × (buffer.new ≡ (specs.chacha20_aead_encrypt self.now nonce.now associated_data.now buffer.old).0)
+        }
+        ensures refused {
+            specs.P_MAX ≤ length buffer.old → (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+        }
+    {
+        seal_detached(&self.key, nonce, associated_data, buffer)
+    }
+
+    /// Checks `tag`, and then decrypts `buffer` in place. On an error it stays as it was.
+    pub fn decrypt_in_place_detached(
+        &self,
+        nonce: &[u8; 12],
+        associated_data: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), Error>
+        ensures opened {
+            length buffer.old < specs.P_MAX →
+              elim (specs.chacha20_aead_decrypt self.now nonce.now associated_data.now buffer.old tag.now) [
+                | some plaintext ↦ (result ≡ Ok tt) × (buffer.new ≡ plaintext)
+                | none ↦ (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+              ]
+        }
+        ensures refused {
+            specs.P_MAX ≤ length buffer.old → (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+        }
+    {
+        open_detached(&self.key, nonce, associated_data, buffer, tag)
+    }
+}
+
+/// XChaCha20-Poly1305, with a key of 32 bytes and a nonce of 24. A contract sees it as its key.
+#[derive(Clone, Copy)]
+pub struct XChaCha20Poly1305 {
+    key: [u8; 32],
+}
+
+impl Model for XChaCha20Poly1305 {
+    ghost Value = { List ℕ };
+    ghost XChaCha20Poly1305 = { λ key. key };
+}
+
+impl XChaCha20Poly1305 {
+    /// The cipher with this key
+    pub fn new(key: &[u8; 32]) -> XChaCha20Poly1305
+        ensures { result ≡ key.now }
+    {
+        XChaCha20Poly1305 { key: *key }
+    }
+
+    /// The ciphertext of `plaintext`, followed by the tag of 16 bytes, with no additional data.
+    pub fn encrypt(&self, nonce: &[u8; 24], plaintext: &[u8]) -> Result<Vec<u8>, Error>
+        ensures sealed {
+            length plaintext.now < specs.P_MAX
+            → result ≡ Ok (specs.seal (specs.subkey self.now nonce.now) (specs.subnonce nonce.now) [] plaintext.now)
+        }
+        ensures refused { specs.P_MAX ≤ length plaintext.now → result ≡ Err (record { }) }
+    {
+        seal_vec(&subkey(&self.key, nonce), &subnonce(nonce), &[], plaintext)
+    }
+
+    /// The same, with additional data `aad`.
+    pub fn encrypt_payload(&self, nonce: &[u8; 24], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error>
+        ensures sealed {
+            length plaintext.now < specs.P_MAX
+            → result
+              ≡ Ok (specs.seal (specs.subkey self.now nonce.now) (specs.subnonce nonce.now) aad.now plaintext.now)
+        }
+        ensures refused { specs.P_MAX ≤ length plaintext.now → result ≡ Err (record { }) }
+    {
+        seal_vec(&subkey(&self.key, nonce), &subnonce(nonce), aad, plaintext)
+    }
+
+    /// The plaintext of a sealed message with no additional data. An altered message is refused.
+    pub fn decrypt(&self, nonce: &[u8; 24], sealed: &[u8]) -> Result<Vec<u8>, Error>
+        ensures opened {
+            elim (specs.unseal (specs.subkey self.now nonce.now) (specs.subnonce nonce.now) [] sealed.now) [
+              | some plaintext ↦ result ≡ Ok plaintext
+              | none ↦ result ≡ Err (record { })
+            ]
+        }
+        ensures authentic {
+            (plaintext : List ℕ) → result ≡ Ok plaintext
+            → sealed.now ≡ specs.seal (specs.subkey self.now nonce.now) (specs.subnonce nonce.now) [] plaintext
+        }
+    {
+        open_vec(&subkey(&self.key, nonce), &subnonce(nonce), &[], sealed)
+    }
+
+    /// The same, with additional data.
+    pub fn decrypt_payload(&self, nonce: &[u8; 24], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error>
+        ensures opened {
+            elim (specs.unseal (specs.subkey self.now nonce.now) (specs.subnonce nonce.now) aad.now sealed.now) [
+              | some plaintext ↦ result ≡ Ok plaintext
+              | none ↦ result ≡ Err (record { })
+            ]
+        }
+        ensures authentic {
+            (plaintext : List ℕ) → result ≡ Ok plaintext
+            → sealed.now ≡ specs.seal (specs.subkey self.now nonce.now) (specs.subnonce nonce.now) aad.now plaintext
+        }
+    {
+        open_vec(&subkey(&self.key, nonce), &subnonce(nonce), aad, sealed)
+    }
+
+    /// Encrypts `buffer` and appends the tag. On an error it stays as it was.
+    pub fn encrypt_in_place(&self, nonce: &[u8; 24], associated_data: &[u8], buffer: &mut Vec<u8>) -> Result<(), Error>
+        ensures sealed {
+            length buffer.old < specs.P_MAX
+            → (result ≡ Ok tt)
+              × (buffer.new
+                ≡ specs.seal (specs.subkey self.now nonce.now) (specs.subnonce nonce.now) associated_data.now
+                    buffer.old)
+        }
+        ensures refused {
+            specs.P_MAX ≤ length buffer.old → (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+        }
+    {
+        seal_in_place(&subkey(&self.key, nonce), &subnonce(nonce), associated_data, buffer)
+    }
+
+    /// Replaces a sealed message with its plaintext. On an error it stays as it was.
+    pub fn decrypt_in_place(&self, nonce: &[u8; 24], associated_data: &[u8], buffer: &mut Vec<u8>) -> Result<(), Error>
+        ensures opened {
+            elim (specs.unseal (specs.subkey self.now nonce.now) (specs.subnonce nonce.now) associated_data.now
+                    buffer.old) [
+              | some plaintext ↦ (result ≡ Ok tt) × (buffer.new ≡ plaintext)
+              | none ↦ (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+            ]
+        }
+        ensures authentic {
+            result ≡ Ok tt
+            → buffer.old
+              ≡ specs.seal (specs.subkey self.now nonce.now) (specs.subnonce nonce.now) associated_data.now buffer.new
+        }
+    {
+        open_in_place(&subkey(&self.key, nonce), &subnonce(nonce), associated_data, buffer)
+    }
+
+    /// Encrypts `buffer` in place, and returns the tag. On an error it stays as it was.
+    pub fn encrypt_in_place_detached(
+        &self,
+        nonce: &[u8; 24],
+        associated_data: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; 16], Error>
+        ensures sealed {
+            length buffer.old < specs.P_MAX →
+              let sealed : List ℕ × List ℕ =
+                specs.chacha20_aead_encrypt (specs.subkey self.now nonce.now) (specs.subnonce nonce.now)
+                  associated_data.now buffer.old in
+              (result ≡ Ok sealed.1) × (buffer.new ≡ sealed.0)
+        }
+        ensures refused {
+            specs.P_MAX ≤ length buffer.old → (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+        }
+    {
+        seal_detached(&subkey(&self.key, nonce), &subnonce(nonce), associated_data, buffer)
+    }
+
+    /// Checks `tag`, and then decrypts `buffer` in place. On an error it stays as it was.
+    pub fn decrypt_in_place_detached(
+        &self,
+        nonce: &[u8; 24],
+        associated_data: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), Error>
+        ensures opened {
+            length buffer.old < specs.P_MAX →
+              elim (specs.chacha20_aead_decrypt (specs.subkey self.now nonce.now) (specs.subnonce nonce.now)
+                      associated_data.now buffer.old tag.now) [
+                | some plaintext ↦ (result ≡ Ok tt) × (buffer.new ≡ plaintext)
+                | none ↦ (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+              ]
+        }
+        ensures refused {
+            specs.P_MAX ≤ length buffer.old → (result ≡ Err (record { })) × (buffer.new ≡ buffer.old)
+        }
+    {
+        open_detached(&subkey(&self.key, nonce), &subnonce(nonce), associated_data, buffer, tag)
+    }
+}

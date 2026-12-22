@@ -1,0 +1,16 @@
+-- Copyright 2026 The chacha20-rattle and chacha20poly1305-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- HChaCha20, as draft-irtf-cfrg-xchacha-03 defines it in section 2.2. The state of section 2.3 of RFC 8439 has the 16
+-- bytes of `nonce` in the places of the block count and the nonce. After the 20 rounds, and with no addition, its
+-- first and its last row are the key.
+
+from Rattle.chacha.specs.Rfc use Words, double_rounds, eight, start, word
+from Prim.Native.Nat use ℕ
+from native.List use drop
+from std.List use List
+
+unfoldable pub hchacha20 : (key nonce : List ℕ) → List ℕ
+hchacha20 key nonce =
+    let s : Words = double_rounds 10 (record (start key (drop 4 nonce)) { w12 = word 0 nonce }) in
+    eight s.w0 s.w1 s.w2 s.w3 s.w12 s.w13 s.w14 s.w15

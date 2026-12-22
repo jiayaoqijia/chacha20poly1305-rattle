@@ -1,0 +1,15 @@
+{
+  "name": "chacha20poly1305-rattle",
+  "owner": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "description": "Use chacha20poly1305-rattle, the authenticated ciphers ChaCha20-Poly1305 and XChaCha20-Poly1305 with proofs, for Rattle.",
+  "plugins": [
+    {
+      "name": "chacha20poly1305-rattle",
+      "source": "./",
+      "description": "Use chacha20poly1305-rattle, the authenticated ciphers ChaCha20-Poly1305 and XChaCha20-Poly1305 with proofs, for Rattle."
+    }
+  ]
+}

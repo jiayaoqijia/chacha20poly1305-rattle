@@ -1,0 +1,98 @@
+-- Copyright 2026 The chacha20poly1305-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Laws for callers: what `seal` gives, `open` takes back, and `open` accepts nothing else.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Rattle.chacha.specs.Lemmas use encrypt-twice, length-encrypt
+from Rattle.chacha.specs.Rfc use chacha20_encrypt, start
+from Rattle.chacha20_poly1305.specs.Rfc use P_MAX, chacha20_aead_decrypt, chacha20_aead_encrypt, same, tag
+from Rattle.chacha20poly1305.specs.Crate use seal, unseal
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.chacha20_poly1305.specs.Rfc use mac_data, poly1305_key_gen
+from Rattle.poly1305.specs.Rfc use accumulate, blocks, key_r, key_s
+from native.Bool use eqb, ltb
+from native.List use drop, drop_left, length, length-append, take, take-append-drop, take_left
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub length-little_endian : (count n : ℕ) → length (little_endian count n) ≡ count
+length-little_endian zero n = refl
+length-little_endian (suc count) n = ap suc (length-little_endian count (n / 256))
+
+-- A tag has 16 bytes.
+pub length-tag : (key nonce aad ciphertext : List ℕ) → length (tag key nonce aad ciphertext) ≡ 16
+unfolding tag
+length-tag key nonce aad ciphertext =
+    let k : List ℕ = poly1305_key_gen key nonce in
+    let m : List ℕ = mac_data aad ciphertext in
+    length-little_endian 16 (accumulate (key_r k) 0 (blocks m) m + key_s k)
+
+pub same-self : (l : List ℕ) → same l l ≡ true
+unfolding same
+same-self [] = refl
+same-self (x ∷ l) = grind_qf (same-self l)
+
+-- The comparison of the RFC's definition is equality.
+pub same-is : (a b : List ℕ) → same a b ≡ true → a ≡ b
+unfolding same
+same-is [] [] is = refl
+same-is [] (y ∷ b) is = absurd (false≢true is)
+same-is (x ∷ a) [] is = absurd (false≢true is)
+same-is (x ∷ a) (y ∷ b) is = ap₂ (λ p l. p ∷ l) (grind_qf is) (same-is a b (grind_qf is))
+
+cond-some : {A : Type 0} (b : Bool) (x : Option A) (p : A) → cond b x none ≡ some p
+    → (b ≡ true) × (x ≡ some p)
+cond-some true x p is = (refl, is)
+cond-some false x p is = absurd (none-ne-some p is)
+
+cond-none : {A : Type 0} (b : Bool) (x : Option A) (p : A) → cond b none x ≡ some p
+    → (b ≡ false) × (x ≡ some p)
+cond-none true x p is = absurd (none-ne-some p is)
+cond-none false x p is = (refl, is)
+
+-- What was sealed opens, if its text is short enough.
+pub unseal-seal : (key nonce aad plaintext : List ℕ) → length plaintext < P_MAX
+    → unseal key nonce aad (seal key nonce aad plaintext) ≡ some plaintext
+unseal-seal key nonce aad p fits =
+    let C : List ℕ = chacha20_encrypt key 1 nonce p in
+    let T : List ℕ = tag key nonce aad C in
+    let lc : length C ≡ length p = length-encrypt (start key nonce) 64 p in
+    let lt : length T ≡ 16 = length-tag key nonce aad C in
+    let ls : length (C ++ T) ≡ length C + 16 = length-append C T ∙ ap (λ n. length C + n) lt in
+    let cut : length (C ++ T) - 16 ≡ length C = omega only (ls) in
+    let long : ltb (length (C ++ T)) 16 ≡ false = grind only (ls) in
+    let short : ltb (length (C ++ T) - 16) P_MAX ≡ true = grind only (cut, lc, fits) in
+    let front : take (length (C ++ T) - 16) (C ++ T) ≡ C = ap (λ n. take n (C ++ T)) cut ∙ take_left C T in
+    let back : drop (length (C ++ T) - 16) (C ++ T) ≡ T = ap (λ n. drop n (C ++ T)) cut ∙ drop_left C T in
+    let decrypted : chacha20_aead_decrypt key nonce aad (take (length (C ++ T) - 16) (C ++ T))
+          (drop (length (C ++ T) - 16) (C ++ T)) ≡ some p =
+      ap₂ (chacha20_aead_decrypt key nonce aad) front back
+      ∙ ap (λ b. cond b (some (chacha20_encrypt key 1 nonce C)) none) (same-self T)
+      ∙ ap some (encrypt-twice (start key nonce) 64 p) in
+    ap (λ b. cond b none (cond (ltb (length (C ++ T) - 16) P_MAX)
+          (chacha20_aead_decrypt key nonce aad (take (length (C ++ T) - 16) (C ++ T))
+            (drop (length (C ++ T) - 16) (C ++ T))) none)) long
+    ∙ ap (λ b. cond b (chacha20_aead_decrypt key nonce aad (take (length (C ++ T) - 16) (C ++ T))
+            (drop (length (C ++ T) - 16) (C ++ T))) none) short
+    ∙ decrypted
+
+-- Only what was sealed opens: a message that `open` accepts is the sealed plaintext that it gives. So a message that
+-- differs from every sealed one, as a changed byte of its text or of its tag makes it, is refused.
+pub unseal-authentic : (key nonce aad sealed plaintext : List ℕ)
+    → unseal key nonce aad sealed ≡ some plaintext → sealed ≡ seal key nonce aad plaintext
+unseal-authentic key nonce aad s p opened =
+    let n : ℕ = length s - 16 in
+    let c : List ℕ = take n s in
+    let t : List ℕ = drop n s in
+    let first = cond-none (ltb (length s) 16) _ p opened in
+    let second = cond-some (ltb n P_MAX) _ p first.1 in
+    let third = cond-some (same t (tag key nonce aad c)) (some (chacha20_encrypt key 1 nonce c)) p second.1 in
+    let is_p : chacha20_encrypt key 1 nonce c ≡ p = some-injective _ _ third.1 in
+    let back : chacha20_encrypt key 1 nonce p ≡ c =
+      ap (chacha20_encrypt key 1 nonce) (sym is_p) ∙ encrypt-twice (start key nonce) 64 c in
+    let right : t ≡ tag key nonce aad c = same-is t (tag key nonce aad c) third.0 in
+    sym (take-append-drop n s)
+    ∙ ap₂ (λ x y. x ++ y) (sym back) (right ∙ ap (tag key nonce aad) (sym back))

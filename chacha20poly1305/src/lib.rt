@@ -1,0 +1,19 @@
+// Copyright 2026 The chacha20poly1305-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The AEADs ChaCha20-Poly1305 of RFC 8439 and XChaCha20-Poly1305 of draft-irtf-cfrg-xchacha-03, with the interface of
+//! the Rust crate `chacha20poly1305`. Each function is proved to compute what the standards define, and decryption is
+//! proved to accept only a message that the key sealed: `specs/Lemmas.antt`.
+//!
+//! **Never use a nonce twice with the same key.** Nothing here checks that. A nonce of 24 bytes is long enough to be
+//! picked at random.
+//!
+//! Nothing is proved or measured about timing. In this source, branches and memory accesses depend only on lengths
+//! and on whether the tag is right, but a compiler may add branches.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod aead;
+
+pub use aead::{ChaCha20Poly1305, Error, XChaCha20Poly1305};

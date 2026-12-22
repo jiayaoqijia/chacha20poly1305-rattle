@@ -1,0 +1,37 @@
+-- Copyright 2026 The chacha20poly1305-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the crate's interface computes, from the AEAD of RFC 8439 (`Rattle.chacha20_poly1305.specs.Rfc`) and HChaCha20
+-- of draft-irtf-cfrg-xchacha-03 (`Rattle.chacha.specs.XChaCha`).
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from native.Bool use ltb
+from native.List use drop, length, take
+from std.Bool use cond
+from std.List use List, ◌++◌, ◌∷◌
+from std.Option use Option, none
+
+pub from Rattle.chacha20_poly1305.specs.Rfc use P_MAX, chacha20_aead_decrypt, chacha20_aead_encrypt
+pub from Rattle.chacha.specs.XChaCha use hchacha20
+
+-- A sealed message, as `encrypt` gives it: the ciphertext, and then the tag of 16 bytes.
+abbrev pub seal : (key nonce aad plaintext : List ℕ) → List ℕ
+seal key nonce aad plaintext =
+    (chacha20_aead_encrypt key nonce aad plaintext).0 ++ (chacha20_aead_encrypt key nonce aad plaintext).1
+
+-- What `decrypt` makes of a sealed message: nothing if it is shorter than a tag, if its text has `P_MAX` bytes or more,
+-- or if the tag is wrong. The crate refuses a text of exactly `P_MAX` bytes, which the RFC would allow.
+abbrev pub unseal : (key nonce aad sealed : List ℕ) → Option (List ℕ)
+unseal key nonce aad sealed =
+    cond (ltb (length sealed) 16) none
+      (cond (ltb (length sealed - 16) P_MAX)
+        (chacha20_aead_decrypt key nonce aad (take (length sealed - 16) sealed) (drop (length sealed - 16) sealed))
+        none)
+
+-- XChaCha20-Poly1305, as section 2.3 of the draft and the crate make it: ChaCha20-Poly1305 with the key that HChaCha20
+-- makes from the first 16 bytes of the nonce of 24, and a nonce of 4 zeros and the last 8 bytes.
+abbrev pub subkey : (key nonce : List ℕ) → List ℕ
+subkey key nonce = hchacha20 key (take 16 nonce)
+
+abbrev pub subnonce : (nonce : List ℕ) → List ℕ
+subnonce nonce = 0 ∷ 0 ∷ 0 ∷ 0 ∷ drop 16 nonce

@@ -1,0 +1,37 @@
+-- Copyright 2026 The chacha20poly1305-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Err, Ok, Result
+from Rattle.chacha20poly1305.specs use seal, subkey, subnonce, unseal
+from Rattle.chacha20poly1305.specs.Lemmas use unseal-seal
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.example.crate.needs use there_and_back-returns-goal
+from std.List use List
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto)
+
+-- What `decrypt` gives once the message is known to open
+opened-is : {E : Type 0} (o : Option (List ℕ)) (r : Result (List ℕ) E) (e : E) (p : List ℕ)
+    → o ≡ some p → elim o [ | some q ↦ r ≡ Ok q | none ↦ r ≡ Err e ] → r ≡ Ok p
+opened-is (some q) r e p is h = h ∙ ap Ok (some-injective q p is)
+opened-is none r e p is h = absurd (none-ne-some p is)
+
+pub there_and_back-returns {𝓁} : there_and_back-returns-goal {𝓁}
+there_and_back-returns known =
+    let cipher = known.new-cipher.result in
+    let N = known.args.nonce.now in
+    let A = known.args.aad.now in
+    let T = known.args.text.now in
+    let K = subkey cipher N in
+    let made = sym known.in_ok-sealed.is ∙ known.encrypt_payload-sealed.ensures.sealed known.requires in
+    let sealed : known.deref.result.now ≡ seal K (subnonce N) A T =
+      known.deref.ensures.value ∙ ap (λ r. elim r [ | Ok v ↦ v | Err _ ↦ known.in_ok-sealed.field-0 ]) made in
+    opened-is _ known.decrypt_payload.result _ T
+      (ap (unseal K (subnonce N) A) sealed ∙ unseal-seal K (subnonce N) A T known.requires)
+      known.decrypt_payload.ensures.opened

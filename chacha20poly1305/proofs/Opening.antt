@@ -1,0 +1,107 @@
+-- Copyright 2026 The chacha20poly1305-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Steps for the proofs of opening: what a refusal says, and how an accepted message was sealed.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from Rattle.chacha20_poly1305.specs.Rfc use P_MAX, chacha20_aead_decrypt
+from Rattle.chacha20poly1305.specs.Crate use seal, unseal
+from Rattle.chacha20poly1305.specs.Lemmas use unseal-authentic
+from native.Bool use ltb
+from native.List use drop, length, length-drop, length-take_of_le, take, take-append-drop, take_of_length-le
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_err : {A E : Type 0} → Result A E → Bool
+is_err r = elim r [ | Ok _ ↦ false | Err _ ↦ true ]
+
+-- A vector that `open` gave was sealed.
+pub opened-vec : {E : Type 0} (k n a s : List ℕ) (r : Result (List ℕ) E) (e : E)
+    → elim (unseal k n a s) [ | some p ↦ r ≡ Ok p | none ↦ r ≡ Err e ]
+    → (p : List ℕ) → r ≡ Ok p → s ≡ seal k n a p
+opened-vec k n a s r e is p ok = go (unseal k n a s) refl is
+  where
+    go : (o : Option (List ℕ)) → unseal k n a s ≡ o → elim o [ | some q ↦ r ≡ Ok q | none ↦ r ≡ Err e ]
+        → s ≡ seal k n a p
+    go (some q) eq h =
+      unseal-authentic k n a s p (eq ∙ ap some (ap (λ x. elim x [ | Ok v ↦ v | Err _ ↦ q ]) (sym h ∙ ok)))
+    go none eq h = absurd (false≢true (ap is_err (sym ok ∙ h)))
+
+-- The same for a buffer that was opened in place.
+pub opened-in-place : {E : Type 0} (k n a old new : List ℕ) (r : Result ⊤ E) (e : E)
+    → elim (unseal k n a old) [ | some p ↦ (r ≡ Ok tt) × (new ≡ p) | none ↦ (r ≡ Err e) × (new ≡ old) ]
+    → r ≡ Ok tt → old ≡ seal k n a new
+opened-in-place k n a old new r e is ok = go (unseal k n a old) refl is
+  where
+    go : (o : Option (List ℕ)) → unseal k n a old ≡ o
+        → elim o [ | some p ↦ (r ≡ Ok tt) × (new ≡ p) | none ↦ (r ≡ Err e) × (new ≡ old) ]
+        → old ≡ seal k n a new
+    go (some q) eq h = unseal-authentic k n a old new (eq ∙ ap some (sym h.1))
+    go none eq h = absurd (false≢true (ap is_err (sym ok ∙ h.0)))
+
+-- A refusal of the text and the tag: then the buffer is as it was.
+dec-none : {E : Type 0} (d : Option (List ℕ)) (r : Result ⊤ E) (e : E) (mid buf : List ℕ)
+    → elim d [ | some p ↦ (r ≡ Ok tt) × (mid ≡ p) | none ↦ (r ≡ Err e) × (mid ≡ buf) ]
+    → is_err r ≡ true → (d ≡ none) × (mid ≡ buf)
+dec-none (some p) r e mid buf h bad = absurd (false≢true (ap is_err (sym h.0) ∙ bad))
+dec-none none r e mid buf h bad = (refl, h.1)
+
+both-none : {A : Type 0} (b : Bool) (x : A) → cond b x x ≡ x
+both-none true x = refl
+both-none false x = refl
+
+unseal-none : (k n a old : List ℕ) → 16 ≤ length old
+    → (ltb (length old - 16) P_MAX ≡ false)
+      ⊎ (chacha20_aead_decrypt k n a (take (length old - 16) old) (drop (length old - 16) old) ≡ none)
+    → unseal k n a old ≡ none
+unseal-none k n a old long why =
+    let first : ltb (length old) 16 ≡ false = grind only (long) in
+    let rest : cond (ltb (length old - 16) P_MAX)
+          (chacha20_aead_decrypt k n a (take (length old - 16) old) (drop (length old - 16) old)) none ≡ none =
+      elim why [
+        | inl fails ↦ ap (λ b. cond b (chacha20_aead_decrypt k n a (take (length old - 16) old)
+            (drop (length old - 16) old)) none) fails
+        | inr fails ↦
+            ap (λ d. cond (ltb (length old - 16) P_MAX) d none) fails ∙ both-none (ltb (length old - 16) P_MAX) none
+      ] in
+    ap (λ b. cond b none (cond (ltb (length old - 16) P_MAX)
+          (chacha20_aead_decrypt k n a (take (length old - 16) old) (drop (length old - 16) old)) none)) first
+    ∙ rest
+
+-- The text and the tag of a buffer that was refused: nothing opens, and the buffer is the text.
+pub failed : {E : Type 0} (k n a old buf tg mid : List ℕ) (r : Result ⊤ E) (e : E)
+    → 16 ≤ length old
+    → buf ≡ take (length old - 16) old
+    → tg ≡ take 16 (drop (length old - 16) old)
+    → (length buf < P_MAX → elim (chacha20_aead_decrypt k n a buf tg) [
+           | some p ↦ (r ≡ Ok tt) × (mid ≡ p)
+           | none ↦ (r ≡ Err e) × (mid ≡ buf) ])
+    → (P_MAX ≤ length buf → (r ≡ Err e) × (mid ≡ buf))
+    → is_err r ≡ true
+    → (unseal k n a old ≡ none) × (mid ++ tg ≡ old)
+failed k n a old buf tg mid r e long bufIs tgIs opened refused bad =
+    let at : ℕ = length old - 16 in
+    let tail : tg ≡ drop at old =
+      tgIs ∙ take_of_length-le (drop at old) {i = 16} (omega only (length-drop at old, long)) in
+    let size : length buf ≡ at = ap length bufIs ∙ length-take_of_le at old (omega only (long)) in
+    let whole : buf ++ tg ≡ old = ap₂ (λ x y. x ++ y) bufIs tail ∙ take-append-drop at old in
+    let cases : (length buf < P_MAX) ⊎ (P_MAX ≤ length buf) = omega in
+    elim cases [
+      | inl lt ↦
+          let d = dec-none (chacha20_aead_decrypt k n a buf tg) r e mid buf (opened lt) bad in
+          (unseal-none k n a old long (inr (ap₂ (chacha20_aead_decrypt k n a) (sym bufIs) (sym tail) ∙ d.0)),
+            ap (λ x. x ++ tg) d.1 ∙ whole)
+      | inr ge ↦
+          (unseal-none k n a old long (inl (grind only (ge, size))), ap (λ x. x ++ tg) (refused ge).1 ∙ whole)
+    ]
+
+-- The goal of a refusal, once nothing opens
+pub none-case : {E : Type 0} {r : Result ⊤ E} {e : E} (o : Option (List ℕ)) (new old : List ℕ)
+    → o ≡ none → r ≡ Err e → new ≡ old
+    → elim o [ | some p ↦ (r ≡ Ok tt) × (new ≡ p) | none ↦ (r ≡ Err e) × (new ≡ old) ]
+none-case (some p) new old is err same = absurd (none-ne-some p (sym is))
+none-case none new old is err same = (err, same)
